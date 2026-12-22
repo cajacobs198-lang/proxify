@@ -1,0 +1,11 @@
+# build output
+libproxify.so
+*.o
+
+# Python
+__pycache__/
+*.pyc
+
+# local logs from --log / --jsonl
+*.log
+*.jsonl

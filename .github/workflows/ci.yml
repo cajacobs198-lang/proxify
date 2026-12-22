@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build libproxify (warnings are errors)
+        run: make libproxify.so CFLAGS="-O2 -Wall -Wextra -Wformat=2 -Werror"
+
+      - name: Install requests (exercised by one test)
+        run: python -m pip install requests
+
+      - name: Run tests
+        run: make test PYTHON=python

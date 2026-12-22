@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""proxify: run a command with its network traffic sent through a SOCKS5 proxy.
+
+With no --proxy, starts socksdbg on a free port so you see every connection the
+command (and its child processes) makes, then shuts it down when it exits.
+
+    ./proxify -- curl -s https://example.com
+    ./proxify --hexdump --deny '*.segment.io' -- python3 my_enrichment_job.py
+    ./proxify --proxy 127.0.0.1:9050 -- git fetch        # use an existing proxy
+
+Capture modes (--mode):
+  preload  LD_PRELOAD libproxify.so: hooks connect()/getaddrinfo() in every
+           dynamically linked program and its children (curl, Node, Python,
+           Ruby, Java...). Built from libproxify.c on first use if a C
+           compiler is installed.
+  python   Python socket shim (shim/sitecustomize.py) for Python programs,
+           plus the env vars below for everything else.
+  env      Only ALL_PROXY / HTTPS_PROXY / HTTP_PROXY = socks5h://... (curl,
+           git, pip, static Go binaries, most CLIs).
+  auto     preload if libproxify.so is available, otherwise python (default).
+"""
+import argparse
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LIB = os.path.join(HERE, "libproxify.so")
+SRC = os.path.join(HERE, "libproxify.c")
+
+
+def ensure_lib():
+    """Make sure libproxify.so exists and is newer than its source; build it if we can."""
+    if os.path.exists(LIB) and (not os.path.exists(SRC) or os.path.getmtime(LIB) >= os.path.getmtime(SRC)):
+        return True
+    if not os.path.exists(SRC):
+        return False
+    cc = next(filter(None, map(shutil.which, (os.environ.get("CC", "cc"), "gcc", "clang"))), None)
+    if not cc:
+        return False
+    print(f"proxify: building libproxify.so with {cc}", file=sys.stderr)
+    built = subprocess.run([cc, "-O2", "-Wall", "-Wextra", "-shared", "-fPIC",
+                            "-o", LIB, SRC, "-ldl", "-pthread"]).returncode == 0
+    return built
+
+
+def numeric(proxy):
+    """libproxify only takes a numeric address; resolve a hostname here."""
+    host, _, port = proxy.rpartition(":")
+    host = host.strip("[]") or "127.0.0.1"
+    ip = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)[0][4][0]
+    return f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        usage="proxify [options] -- command [args...]",
+        description=__doc__.split("\n\n")[0],
+        epilog="Options after the first group are passed to the built-in socksdbg server.")
+    ap.add_argument("--proxy", metavar="HOST:PORT", help="use this SOCKS5 proxy instead of starting socksdbg")
+    ap.add_argument("--mode", choices=("auto", "preload", "python", "env"), default="auto",
+                    help="how to capture traffic (default auto; see top of file)")
+    ap.add_argument("--loopback", action="store_true",
+                    help="also proxy connections to localhost (preload and python modes)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="shim prints each redirected connect")
+    srv = ap.add_argument_group("socksdbg options")
+    srv.add_argument("--hexdump", action="store_true")
+    srv.add_argument("--max-dump", metavar="N")
+    srv.add_argument("--deny", action="append", default=[], metavar="GLOB")
+    srv.add_argument("--delay", metavar="MS")
+    srv.add_argument("--upstream", metavar="socks5://H:P")
+    srv.add_argument("--resolve", action="append", default=[], metavar="NAME=IP")
+    srv.add_argument("--jsonl", metavar="FILE")
+    srv.add_argument("--log", metavar="FILE")
+
+    argv = sys.argv[1:]
+    if "--" not in argv:
+        ap.error("put the command after --, e.g. proxify -- curl https://example.com")
+    split = argv.index("--")
+    args, command = ap.parse_args(argv[:split]), argv[split + 1:]
+    if not command:
+        ap.error("no command given after --")
+
+    mode = args.mode
+    if mode in ("auto", "preload"):
+        if ensure_lib():
+            mode = "preload"
+        elif mode == "preload":
+            sys.exit("proxify: libproxify.so isn't built and no C compiler was found; "
+                     "install gcc (sudo apt install gcc) or use --mode python")
+        else:
+            print("proxify: libproxify.so not available (needs a C compiler); "
+                  "using --mode python", file=sys.stderr)
+            mode = "python"
+
+    server = None
+    if args.proxy:
+        proxy = args.proxy
+    else:
+        read_fd, write_fd = os.pipe()
+        cmd = [sys.executable, os.path.join(HERE, "socksdbg.py"), "--port", "0",
+               "--ready-fd", str(write_fd)]
+        if args.hexdump:
+            cmd.append("--hexdump")
+        for flag in ("max_dump", "delay", "upstream", "jsonl", "log"):
+            if getattr(args, flag):
+                cmd += ["--" + flag.replace("_", "-"), getattr(args, flag)]
+        for pat in args.deny:
+            cmd += ["--deny", pat]
+        for mapping in args.resolve:
+            cmd += ["--resolve", mapping]
+        server = subprocess.Popen(cmd, pass_fds=(write_fd,), start_new_session=True)
+        os.close(write_fd)
+        with os.fdopen(read_fd) as ready:
+            port = ready.readline().strip()
+        if not port:
+            sys.exit("proxify: socksdbg failed to start")
+        proxy = f"127.0.0.1:{port}"
+
+    env = dict(os.environ)
+    if mode == "preload":
+        env["LD_PRELOAD"] = LIB + (":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else "")
+        env["PROXIFY_SOCKS"] = numeric(proxy)
+    if mode in ("python", "env"):
+        url = f"socks5h://{proxy}"
+        for var in ("ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"):
+            env[var] = env[var.lower()] = url
+        env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
+    if mode == "python":
+        shim = os.path.join(HERE, "shim")
+        env["PYTHONPATH"] = shim + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["PROXIFY_SOCKS"] = proxy
+    if args.loopback:
+        env["PROXIFY_LOOPBACK"] = "1"
+    if args.verbose:
+        env["PROXIFY_VERBOSE"] = "1"
+
+    try:
+        child = subprocess.Popen(command, env=env)
+    except FileNotFoundError:
+        if server:
+            server.terminate()
+        sys.exit(f"proxify: command not found: {command[0]}")
+
+    # Ctrl-C reaches the child through the terminal; just wait for it to exit.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    code = child.wait()
+    if server:
+        time.sleep(0.3)  # let socksdbg log the final "closed" lines
+        server.send_signal(signal.SIGINT)
+        try:
+            server.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            server.kill()
+    sys.exit(code if code >= 0 else 128 - code)
+
+
+if __name__ == "__main__":
+    main()
