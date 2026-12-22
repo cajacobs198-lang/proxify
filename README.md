@@ -23,7 +23,7 @@ $ ./proxify -- node app.mjs
 11:54:51.342 #1 closed example.com:443  ok  ↑1.8KB ↓6.2KB  0.50s
 ```
 
-Python 3.9+ with no dependencies. The `LD_PRELOAD` library needs a C
+Python 3.11+ with no dependencies. The `LD_PRELOAD` library needs a C
 compiler and Linux.
 
 ## Why
@@ -169,8 +169,8 @@ under 32 threads) and Node (`fetch` alone and in parallel, `http.get`,
 `net.connect`, `dns.lookup`, a bad host). Suites skip themselves when their
 tool is missing.
 
-CI builds the library with `-Werror` and runs the suite on Python 3.9 and
-3.13 with Node 22.
+CI builds the library with `-Werror` and runs the suite with Node 22 on
+Python 3.11 (Ubuntu 24.04) and Python 3.14 (latest Ubuntu).
 
 ## Limitations
 
